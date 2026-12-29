@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::{Dict, Document, Object, PdfString, Stream};
 
-use crate::{GlyphError, GlyphOutline, ShapedCluster, ShapedScript, latin_has, literal, shape_latin, shape_thai, shaped_glyph};
+use crate::{GlyphError, GlyphOutline, ShapedCluster, ShapedScript, Std14, latin_has, literal, shape_latin_beside, shape_thai, shaped_glyph};
 
 /// Most glyphs in one Type 3 font: its codes are single bytes, 1–240. Text gets one such font per
 /// 240 distinct clusters it needs.
@@ -54,35 +54,36 @@ pub fn latin_message(e: GlyphError, text: &str) -> String {
 }
 
 /// `line` split as a generated appearance draws it, in typing order: with `thai`, its Thai runs
-/// shaped with the Thai face; with `latin`, its runs of [`latin_fallback`] characters shaped with
-/// the bundled Inter face; and the text between them, left to the standard font. An error when a
-/// run can't be shaped (no Thai face, a missing character).
-pub fn fallback_pieces(line: &str, thai: bool, latin: bool) -> Result<Vec<Piece>, GlyphError> {
+/// shaped with the Thai face; with `latin`, the standard font the text is set in, its runs of
+/// [`latin_fallback`] characters shaped to match that font ([`crate::shape_latin_beside`]); and the
+/// text between them, left to the standard font. An error when a run can't be shaped (no Thai
+/// face, a missing character).
+pub fn fallback_pieces(line: &str, thai: bool, latin: Option<Std14>) -> Result<Vec<Piece>, GlyphError> {
     fallback_runs(line, thai, latin)
         .into_iter()
         .map(|(run, s)| match run {
             Run::Thai => shape_thai(&s).map(Piece::Shaped),
-            Run::Latin => shape_latin(&s).map(Piece::Shaped),
+            Run::Latin(font) => shape_latin_beside(&s, font).map(Piece::Shaped),
             Run::Standard => Ok(Piece::Latin(s)),
         })
         .collect()
 }
 
-/// What draws a run of text: the Thai face, the bundled Inter face or the standard font.
+/// What draws a run of text: the Thai face, the face matching a standard font (or Inter), or the standard font.
 #[derive(Clone, Copy, PartialEq)]
 enum Run {
     Thai,
-    Latin,
+    Latin(Std14),
     Standard,
 }
 
 /// `line` split into the runs [`fallback_pieces`] shapes or leaves to the standard font.
-fn fallback_runs(line: &str, thai: bool, latin: bool) -> Vec<(Run, String)> {
+fn fallback_runs(line: &str, thai: bool, latin: Option<Std14>) -> Vec<(Run, String)> {
     let kind = |c: char| {
         if thai && is_thai(c) {
             Run::Thai
-        } else if latin && latin_fallback(c) {
-            Run::Latin
+        } else if let Some(font) = latin.filter(|_| latin_fallback(c)) {
+            Run::Latin(font)
         } else {
             Run::Standard
         }
@@ -92,7 +93,7 @@ fn fallback_runs(line: &str, thai: bool, latin: bool) -> Vec<(Run, String)> {
         let k = kind(c);
         // A combining mark the standard font lacks is drawn on its letter by the bundled face:
         // the letter moves from the standard font's run into a run of the face's.
-        if k == Run::Latin
+        if matches!(k, Run::Latin(_))
             && is_mark(c)
             && let Some((Run::Standard, s)) = runs.last_mut()
             && let Some(base) = s.chars().last().filter(|b| latin_has(*b) && !matches!(b, '\n' | '\r'))
@@ -102,8 +103,8 @@ fn fallback_runs(line: &str, thai: bool, latin: bool) -> Vec<(Run, String)> {
                 runs.pop();
             }
             match runs.last_mut() {
-                Some((Run::Latin, s)) => s.extend([base, c]),
-                _ => runs.push((Run::Latin, [base, c].into_iter().collect())),
+                Some((Run::Latin(_), s)) => s.extend([base, c]),
+                _ => runs.push((k, [base, c].into_iter().collect())),
             }
             continue;
         }
@@ -123,22 +124,22 @@ fn is_mark(c: char) -> bool {
 /// The width of `text` at `size` as [`fallback_pieces`] splits it, the standard font's pieces
 /// measured by `standard`. Text with nothing for the fallback faces, or that they can't shape, is
 /// measured by `standard` as a whole (drawing then reports why).
-pub fn fallback_width(text: &str, size: f64, thai: bool, latin: bool, standard: impl Fn(&str, f64) -> f64) -> f64 {
+pub fn fallback_width(text: &str, size: f64, thai: bool, latin: Option<Std14>, standard: impl Fn(&str, f64) -> f64) -> f64 {
     shaped_width(text, size, thai, latin, &standard).unwrap_or_else(|| standard(text, size))
 }
 
 /// [`fallback_width`], or `None` for text with nothing for the fallback faces, or that they can't
 /// shape. As [`pieces_width`] sums [`fallback_pieces`], but a run measured before isn't shaped
 /// again.
-pub fn shaped_width(text: &str, size: f64, thai: bool, latin: bool, standard: impl Fn(&str, f64) -> f64) -> Option<f64> {
-    if !text.chars().any(|c| (thai && is_thai(c)) || (latin && latin_fallback(c))) {
+pub fn shaped_width(text: &str, size: f64, thai: bool, latin: Option<Std14>, standard: impl Fn(&str, f64) -> f64) -> Option<f64> {
+    if !text.chars().any(|c| (thai && is_thai(c)) || (latin.is_some() && latin_fallback(c))) {
         return None;
     }
     let mut width = 0.0;
     for (run, s) in fallback_runs(text, thai, latin) {
         let advances = match run {
             Run::Thai => thai_advances(&s)?,
-            Run::Latin => latin_advances(&s)?,
+            Run::Latin(font) => latin_advances(&s, font)?,
             Run::Standard => {
                 width += standard(&s, size);
                 continue;
@@ -218,8 +219,8 @@ thread_local! {
     /// to find its widest glyph or where a long word breaks), and shaping one costs far more than a standard font's
     /// letter's width (#10396).
     static THAI_ADVANCES: Advances = Advances::default();
-    /// The same for the runs the bundled Inter face draws.
-    static LATIN_ADVANCES: Advances = Advances::default();
+    /// The same for the runs drawn to match a standard font, one list for each `Std14`, in its order.
+    static LATIN_ADVANCES: [Advances; 14] = std::array::from_fn(|_| Advances::default());
 }
 
 /// The per-em advances of the shaped clusters of Thai run `run`, in order; `None` when the Thai face can't shape it.
@@ -227,12 +228,12 @@ fn thai_advances(run: &str) -> Option<std::rc::Rc<[f64]>> {
     THAI_ADVANCES.with(|cache| advances(cache, run, shape_thai))
 }
 
-/// [`thai_advances`] for a run of the bundled Inter face.
-fn latin_advances(run: &str) -> Option<std::rc::Rc<[f64]>> {
-    LATIN_ADVANCES.with(|cache| advances(cache, run, shape_latin))
+/// [`thai_advances`] for a run drawn beside text in the standard font `font`.
+fn latin_advances(run: &str, font: Std14) -> Option<std::rc::Rc<[f64]>> {
+    LATIN_ADVANCES.with(|caches| advances(caches.get(font as usize)?, run, |s| shape_latin_beside(s, font)))
 }
 
-fn advances(cache: &Advances, run: &str, shape: fn(&str) -> Result<Vec<ShapedCluster>, GlyphError>) -> Option<std::rc::Rc<[f64]>> {
+fn advances(cache: &Advances, run: &str, shape: impl Fn(&str) -> Result<Vec<ShapedCluster>, GlyphError>) -> Option<std::rc::Rc<[f64]>> {
     let shape = |run: &str| -> Option<std::rc::Rc<[f64]>> {
         #[cfg(test)]
         SHAPED_FOR_WIDTH.with(|n| n.set(n.get() + 1));
@@ -431,17 +432,17 @@ impl ShapedFonts {
 /// appearance. Thai the face can't draw, and every line when a glyph can't be read, is left to the
 /// standard font, whose encoder writes `?` for it; [`first_undrawable`] reports that.
 pub fn appearance_lines(lines: &[String], fonts: &mut Dict) -> (Vec<Vec<Piece>>, ShapedFonts) {
-    fallback_appearance_lines(lines, true, false, fonts)
+    fallback_appearance_lines(lines, true, None, fonts)
 }
 
 /// [`appearance_lines`] with the pieces [`fallback_pieces`] splits each line into: its Thai with
 /// `thai`, and with `latin` the Latin, Greek and Cyrillic characters the standard fonts lack, drawn
-/// from the bundled Inter face. Their Type 3 fonts are named `PCTh…` when Thai is drawn, else
+/// to match that font. Their Type 3 fonts are named `PCTh…` when Thai is drawn, else
 /// `PCLa…`. A line whose runs can't be shaped, and every line when a glyph can't be read, is left
 /// to the standard font, which writes `?` for what it lacks; the caller reports that.
-pub fn fallback_appearance_lines(lines: &[String], thai: bool, latin: bool, fonts: &mut Dict) -> (Vec<Vec<Piece>>, ShapedFonts) {
+pub fn fallback_appearance_lines(lines: &[String], thai: bool, latin: Option<Std14>, fonts: &mut Dict) -> (Vec<Vec<Piece>>, ShapedFonts) {
     let plain = |l: &String| vec![Piece::Latin(l.clone())];
-    let needs = |c: char| (thai && is_thai(c)) || (latin && latin_fallback(c));
+    let needs = |c: char| (thai && is_thai(c)) || (latin.is_some() && latin_fallback(c));
     let pieces: Vec<Vec<Piece>> =
         lines.iter().map(|l| if l.chars().any(needs) { fallback_pieces(l, thai, latin).unwrap_or_else(|_| plain(l)) } else { plain(l) }).collect();
     let prefix = if thai { "PCTh" } else { "PCLa" };
@@ -560,7 +561,7 @@ fn type3_font(clusters: &[&ShapedCluster], outlines: &HashMap<(ShapedScript, u32
                 ShapedScript::Arabic => "Arabic",
                 ShapedScript::Hebrew => "Hebrew",
                 ShapedScript::Thai => "Thai",
-                ShapedScript::Latin => "Inter",
+                ShapedScript::Latin | ShapedScript::Beside(_) => "Inter",
             },
             |f| f.family,
         ),
@@ -721,38 +722,38 @@ mod tests {
     }
 
     /// #6822: Greek, and the Latin and Cyrillic letters WinAnsiEncoding lacks, are shaped with the
-    /// bundled Inter face, which every build has; what WinAnsi holds stays the standard font's.
+    /// face matching the standard font, or Inter, which every build has; what WinAnsi holds stays the standard font's.
     #[test]
     fn letters_the_standard_fonts_lack_are_shaped_with_the_bundled_face() {
         assert!(latin_fallback('Γ') && latin_fallback('ř') && latin_fallback('ж'));
         assert!(!latin_fallback('é') && !latin_fallback('a') && !latin_fallback('\n') && !latin_fallback('北') && !latin_fallback('ก'));
         // Text WinAnsi holds is one piece for the standard font, measured by it.
-        assert_eq!(fallback_pieces("Café (±)", false, true).unwrap(), [Piece::Latin("Café (±)".into())]);
-        assert_eq!(fallback_width("Café", 10.0, false, true, |s, size| s.chars().count() as f64 * size), 40.0);
+        assert_eq!(fallback_pieces("Café (±)", false, Some(Std14::Helvetica)).unwrap(), [Piece::Latin("Café (±)".into())]);
+        assert_eq!(fallback_width("Café", 10.0, false, Some(Std14::Helvetica), |s, size| s.chars().count() as f64 * size), 40.0);
         // Greek words, with the standard font's space between them.
-        let pieces = fallback_pieces("Γειά σου", false, true).unwrap();
+        let pieces = fallback_pieces("Γειά σου", false, Some(Std14::Helvetica)).unwrap();
         assert!(
             matches!(&pieces[..], [Piece::Shaped(a), Piece::Latin(sp), Piece::Shaped(b)] if sp == " " && a.len() == 4 && b.len() == 3),
             "{pieces:?}"
         );
         let text: String = clusters([pieces.as_slice()]).map(|c| c.text.as_str()).collect();
         assert_eq!(text, "Γειάσου", "each character copies once");
-        assert!(clusters([pieces.as_slice()]).all(|c| c.script == ShapedScript::Latin && c.advance > 0.0));
-        assert!(fallback_width("Γειά", 10.0, false, true, |_, _| 0.0) > 0.0);
+        assert!(clusters([pieces.as_slice()]).all(|c| matches!(c.script, ShapedScript::Latin | ShapedScript::Beside(Std14::Helvetica)) && c.advance > 0.0));
+        assert!(fallback_width("Γειά", 10.0, false, Some(Std14::Helvetica), |_, _| 0.0) > 0.0);
         // Mixed: the Latin stays the standard font's.
-        let mixed = fallback_pieces("Name: Γειά ok", false, true).unwrap();
+        let mixed = fallback_pieces("Name: Γειά ok", false, Some(Std14::Helvetica)).unwrap();
         assert!(matches!(&mixed[..], [Piece::Latin(a), Piece::Shaped(_), Piece::Latin(b)] if a == "Name: " && b == " ok"), "{mixed:?}");
         // A combining accent the standard font lacks takes its letter with it.
-        let accent = fallback_pieces("Cafe\u{301}!", false, true).unwrap();
+        let accent = fallback_pieces("Cafe\u{301}!", false, Some(Std14::Helvetica)).unwrap();
         assert!(
             matches!(&accent[..], [Piece::Latin(a), Piece::Shaped(c), Piece::Latin(b)] if a == "Caf" && b == "!" && c.iter().map(|c| c.text.as_str()).collect::<String>() == "e\u{301}"),
             "{accent:?}"
         );
         // Without `latin`, nothing changes.
-        assert_eq!(fallback_pieces("Γειά", false, false).unwrap(), [Piece::Latin("Γειά".into())]);
+        assert_eq!(fallback_pieces("Γειά", false, None).unwrap(), [Piece::Latin("Γειά".into())]);
         // The fonts are built under PCLa names, and a character no face here has stays `?`.
         let mut fonts = Dict::new();
-        let (lines, shaped) = fallback_appearance_lines(&["Γειά 北".to_string()], false, true, &mut fonts);
+        let (lines, shaped) = fallback_appearance_lines(&["Γειά 北".to_string()], false, Some(Std14::Helvetica), &mut fonts);
         assert!(fonts.iter().any(|(k, _)| k.starts_with(b"PCLa")));
         assert!(matches!(&lines[0][..], [Piece::Shaped(c), Piece::Latin(rest)] if shaped.code(&c[0]).is_some() && rest == " 北"), "{lines:?}");
         assert_eq!(first_undrawable_in_line(" 北"), Some('北'));
@@ -812,13 +813,38 @@ mod tests {
         let standard = |s: &str, size: f64| s.chars().count() as f64 * size * 0.5;
         let text = "Příliš žluťoučký ke\u{30C}";
         let shaped = || SHAPED_FOR_WIDTH.with(std::cell::Cell::get);
-        fallback_width(text, 10.0, true, true, standard);
+        fallback_width(text, 10.0, true, Some(Std14::Helvetica), standard);
         let after_first = shaped();
         assert!(after_first > 0, "the runs are shaped through the remembered advances");
         for size in [10.0, 7.5, 31.0] {
-            let expected = pieces_width(&fallback_pieces(text, true, true).unwrap(), size, 0.0, standard);
-            assert_eq!(fallback_width(text, size, true, true, standard).to_bits(), expected.to_bits(), "at {size}");
+            let expected = pieces_width(&fallback_pieces(text, true, Some(Std14::Helvetica)).unwrap(), size, 0.0, standard);
+            assert_eq!(fallback_width(text, size, true, Some(Std14::Helvetica), standard).to_bits(), expected.to_bits(), "at {size}");
         }
         assert_eq!(shaped(), after_first, "the runs were shaped once, by the first measuring");
+    }
+
+    /// A letter WinAnsi lacks looks like the text beside it: as wide as its base letter in that standard font, which
+    /// only the face of the same family, weight and slant is. Inter draws it in a build without those faces.
+    #[test]
+    fn a_fallback_letter_matches_the_standard_font_beside_it() {
+        use Std14::*;
+        for font in [
+            Helvetica, HelveticaBold, HelveticaOblique, HelveticaBoldOblique, TimesRoman, TimesBold, TimesItalic, TimesBoldItalic, Courier,
+            CourierBold, CourierOblique, CourierBoldOblique,
+        ] {
+            let pieces = fallback_pieces("ășțĂȘȚ", false, Some(font)).unwrap();
+            let [Piece::Shaped(clusters)] = pieces.as_slice() else { panic!("{pieces:?}") };
+            let Some(face) = crate::metric_face(font) else {
+                assert!(clusters.iter().all(|c| c.script == ShapedScript::Latin), "{font:?}");
+                continue;
+            };
+            assert_eq!(face.style.contains("Bold"), font.base_font().contains("Bold"), "{font:?}");
+            assert_eq!(face.style.contains("Italic"), font.base_font().contains("Oblique") || font.base_font().contains("Italic"), "{font:?}");
+            for (c, base) in clusters.iter().zip(["a", "s", "t", "A", "S", "T"]) {
+                assert_eq!(c.script, ShapedScript::Beside(font));
+                let width = font.text_width(base, 1.0);
+                assert!((c.advance - width).abs() < 0.002, "{font:?} {}: {} beside {width}", c.text, c.advance);
+            }
+        }
     }
 }

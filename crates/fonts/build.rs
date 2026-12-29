@@ -29,10 +29,28 @@ fn main() {
         println!("cargo::error=CRAFT_FONTS_REQUIRED is set but CRAFT_FONTS_DIR is missing");
     }
     src.push_str("];\n");
+    src.push_str(&metric_fonts(required));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("craft_fonts.rs");
     if let Err(e) = std::fs::write(&out, src) {
         println!("cargo::error=writing {}: {e}", out.display());
     }
+}
+
+/// The `METRIC_FONTS` table: craft-fonts' faces with the advance widths of the standard fonts, from its opt-in
+/// Latin manifest. Empty without a checkout, on wasm32 (the size limit above), and, unless craft-fonts is required,
+/// when that manifest can't be read.
+fn metric_fonts(required: bool) -> String {
+    let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
+    let mut entries = String::new();
+    if let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").map(PathBuf::from).filter(|d| !wasm && d.exists()) {
+        let families = ["Liberation Sans", "Liberation Serif", "Liberation Mono"];
+        match manifest(&dir, &dir.join("fonts/latin-manifest.txt"), wasm, false, &|family| families.contains(&family)) {
+            Ok(e) => entries = e,
+            Err(e) if required => println!("cargo::error={e}"),
+            Err(e) => println!("cargo::warning=building without the metric-compatible fonts: {e}"),
+        }
+    }
+    format!("static METRIC_FONTS: &[EmbeddedFace] = &[\n{entries}];\n")
 }
 
 /// The main manifest, plus the native-only Simplified Chinese manifest. The latter is optional
@@ -40,7 +58,7 @@ fn main() {
 /// never pass the Chinese UI tests only by skipping them.
 fn craft_fonts(dir: &std::path::Path, required: bool) -> Result<String, String> {
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
-    let mut out = manifest(dir, &dir.join("fonts/manifest.txt"), wasm, false)?;
+    let mut out = manifest(dir, &dir.join("fonts/manifest.txt"), wasm, false, &|_| true)?;
     if !wasm {
         let chinese = dir.join("fonts/simplified-chinese-manifest.txt");
         println!("cargo::rerun-if-changed={}", chinese.display());
@@ -49,7 +67,7 @@ fn craft_fonts(dir: &std::path::Path, required: bool) -> Result<String, String> 
                 return Err(format!("{}: CRAFT_FONTS_REQUIRED is set but the simplified-Chinese font manifest is missing", chinese.display()));
             }
             Ok(false) => {}
-            Ok(true) => match manifest(dir, &chinese, false, required) {
+            Ok(true) => match manifest(dir, &chinese, false, required, &|_| true) {
                 Ok(entries) => out.push_str(&entries),
                 // A broken optional addition must never discard the main Japanese/symbol/RTL faces.
                 Err(e) if required => return Err(e),
@@ -62,12 +80,13 @@ fn craft_fonts(dir: &std::path::Path, required: bool) -> Result<String, String> 
     Ok(out)
 }
 
-/// One `EmbeddedFace { .. }` initialiser per manifest line, with the line's face index and role.
+/// One `EmbeddedFace { .. }` initialiser per manifest line whose family `keep` accepts, with the line's face index
+/// and role.
 ///
 /// `strict_cap` is set for the required native Simplified Chinese manifest: a face that does not
 /// fit its cap must fail the build rather than be silently left out, so a required build cannot
 /// pass without the Chinese face it promises.
-fn manifest(dir: &std::path::Path, manifest: &std::path::Path, wasm: bool, strict_cap: bool) -> Result<String, String> {
+fn manifest(dir: &std::path::Path, manifest: &std::path::Path, wasm: bool, strict_cap: bool, keep: &dyn Fn(&str) -> bool) -> Result<String, String> {
     println!("cargo::rerun-if-changed={}", manifest.display());
     let text = std::fs::read_to_string(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
     let entries = craft_fonts_build::parse_manifest(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
@@ -76,7 +95,7 @@ fn manifest(dir: &std::path::Path, manifest: &std::path::Path, wasm: bool, stric
     // CJK face that happens to fit: otherwise CRAFT_FONTS_REQUIRED would pass while the promised
     // Simplified Chinese fallback is still absent.
     let mut has_hans = false;
-    for entry in &entries {
+    for entry in entries.iter().filter(|e| keep(&e.family)) {
         let (family, style, file) = (entry.family.as_str(), entry.style.as_str(), entry.file.as_str());
         let has = |script: &str| entry.scripts.iter().any(|s| s == script);
         // Keep the upstream general CJK size cap. The separately pinned native Chinese UI
@@ -139,13 +158,13 @@ mod manifest_tests {
         let line = |scripts: &str| format!("Fixture | Regular | face.ttf | {scripts} | OFL-1.1 | OFL.txt | 00 | fixture\n");
         for scripts in ["Hant,Latn", "Hans-HK,Latn", "Latn"] {
             std::fs::write(&path, line(scripts)).unwrap();
-            assert!(manifest(&root, &path, false, true).unwrap_err().contains("no Hans face"), "{scripts}");
-            assert!(manifest(&root, &path, false, false).unwrap().contains("EmbeddedFace {"), "optional input stays usable");
+            assert!(manifest(&root, &path, false, true, &|_| true).unwrap_err().contains("no Hans face"), "{scripts}");
+            assert!(manifest(&root, &path, false, false, &|_| true).unwrap().contains("EmbeddedFace {"), "optional input stays usable");
         }
         std::fs::write(&path, line("Latn, Hans")).unwrap();
-        assert!(manifest(&root, &path, false, true).unwrap().contains("EmbeddedFace {"));
+        assert!(manifest(&root, &path, false, true, &|_| true).unwrap().contains("EmbeddedFace {"));
         std::fs::remove_file(root.join("face.ttf")).unwrap();
-        assert!(manifest(&root, &path, false, true).is_err(), "a missing Hans asset cannot satisfy required input");
+        assert!(manifest(&root, &path, false, true, &|_| true).is_err(), "a missing Hans asset cannot satisfy required input");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

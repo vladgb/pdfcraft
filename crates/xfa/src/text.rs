@@ -8,19 +8,19 @@ use pdfcraft_fonts::Std14;
 use pdfcraft_fonts::shaped_text::{self, Piece};
 
 /// `text` split as the form's text is drawn: its Thai shaped from the Thai face, the Latin, Greek
-/// and Cyrillic letters WinAnsiEncoding lacks (`č`, `ř`, `ů`, `Ж`) shaped from the bundled Inter
-/// face, as form fields draw them, and the rest left to the standard font. `None` when it has
+/// and Cyrillic letters WinAnsiEncoding lacks (`č`, `ř`, `ů`, `Ж`) shaped to match `font`, the
+/// standard font it is set in, as form fields draw them, and the rest left to that font. `None` when it has
 /// nothing for those faces, or they can't shape it: the standard font then draws all of it and
-/// writes `?` for what it lacks. Without a Thai face the other letters are still drawn from Inter.
-pub fn shaped_pieces(text: &str) -> Option<Vec<Piece>> {
+/// writes `?` for what it lacks. Without a Thai face the other letters are still shaped.
+pub fn shaped_pieces(text: &str, font: Std14) -> Option<Vec<Piece>> {
     let thai = text.chars().any(shaped_text::is_thai);
     let latin = text.chars().any(shaped_text::latin_fallback);
     if !thai && !latin {
         return None;
     }
-    shaped_text::fallback_pieces(text, thai, latin)
+    shaped_text::fallback_pieces(text, thai, latin.then_some(font))
         .ok()
-        .or_else(|| if thai && latin { shaped_text::fallback_pieces(text, false, true).ok() } else { None })
+        .or_else(|| if thai && latin { shaped_text::fallback_pieces(text, false, Some(font)).ok() } else { None })
 }
 
 /// The standard-14 family a typeface maps to.
@@ -162,7 +162,7 @@ impl Face {
         let standard = |t: &str, size: f64| std14.text_width(t, size);
         // With the retry of `shaped_pieces`; the runs' advances are remembered, as layout measures
         // the same letters again and again (#10396).
-        let shaped = |thai: bool| shaped_text::shaped_width(s, self.size, thai, true, standard);
+        let shaped = |thai: bool| shaped_text::shaped_width(s, self.size, thai, Some(std14), standard);
         shaped(true).or_else(|| shaped(false)).unwrap_or_else(|| standard(s, self.size)) * self.h_scale
     }
 }
@@ -495,7 +495,7 @@ fn text_is_measured_as_its_shaped_pieces_are_drawn() {
     let face = Face::of(&Font::default());
     let std14 = face.family.std14(face.bold, face.italic);
     for text in ["Příliš žluťoučký kůň", "ke\u{30C}", "Жук a Γειά", "plain"] {
-        let expected = match shaped_pieces(text) {
+        let expected = match shaped_pieces(text, std14) {
             Some(pieces) => shaped_text::pieces_width(&pieces, face.size, 0.0, |t, size| std14.text_width(t, size)),
             None => std14.text_width(text, face.size),
         };

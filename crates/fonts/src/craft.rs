@@ -165,6 +165,29 @@ pub fn document_latin_fonts(bold: bool) -> Vec<&'static EmbeddedFace> {
     vec![if bold { &INTER_SEMIBOLD_FACE } else { &INTER_REGULAR_FACE }]
 }
 
+/// The face that stands in for the standard font `font`: the same advance widths, weight and slant (Liberation Sans for
+/// Helvetica, Serif for Times, Mono for Courier). For the letters WinAnsiEncoding lacks, beside text in that font.
+/// `None` without craft-fonts, and for Symbol and ZapfDingbats.
+pub fn metric_face(font: crate::Std14) -> Option<&'static EmbeddedFace> {
+    use crate::Std14 as S;
+    let (family, style) = match font {
+        S::Helvetica => ("Liberation Sans", "Regular"),
+        S::HelveticaBold => ("Liberation Sans", "Bold"),
+        S::HelveticaOblique => ("Liberation Sans", "Italic"),
+        S::HelveticaBoldOblique => ("Liberation Sans", "Bold Italic"),
+        S::TimesRoman => ("Liberation Serif", "Regular"),
+        S::TimesBold => ("Liberation Serif", "Bold"),
+        S::TimesItalic => ("Liberation Serif", "Italic"),
+        S::TimesBoldItalic => ("Liberation Serif", "Bold Italic"),
+        S::Courier => ("Liberation Mono", "Regular"),
+        S::CourierBold => ("Liberation Mono", "Bold"),
+        S::CourierOblique => ("Liberation Mono", "Italic"),
+        S::CourierBoldOblique => ("Liberation Mono", "Bold Italic"),
+        S::Symbol | S::ZapfDingbats => return None,
+    };
+    METRIC_FONTS.iter().find(|f| f.family == family && f.style == style)
+}
+
 fn document_face(faces: &[EmbeddedFace], serif: bool, bold: bool) -> Option<&EmbeddedFace> {
     document_faces(faces, serif, bold).into_iter().next()
 }

@@ -525,7 +525,7 @@ fn a_button_caption_draws_letters_winansi_lacks_from_the_bundled_face() {
     assert_eq!(font.as_dict().unwrap().name(b"Subtype"), Some(&b"Type3"[..]));
     // Centred as drawn: the caption starts as far from the left edge as it ends from the right.
     let start: f64 = shown.split(" Tm").next().and_then(|s| s.split_whitespace().rev().nth(1)).and_then(|x| x.parse().ok()).unwrap();
-    let drawn = pdfcraft_fonts::shaped_text::fallback_width("Vložit přílohu", 10.0, false, true, pdfcraft_fonts::helvetica_width);
+    let drawn = pdfcraft_fonts::shaped_text::fallback_width("Vložit přílohu", 10.0, false, Some(pdfcraft_fonts::Std14::Helvetica), pdfcraft_fonts::helvetica_width);
     assert!((start - (120.0 - drawn - start)).abs() < 0.01, "start {start}, width {drawn}: {shown}");
 
     // A character no bundled face has is still drawn as `?` and reported.

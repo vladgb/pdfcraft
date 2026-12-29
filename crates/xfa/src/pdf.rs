@@ -723,14 +723,14 @@ impl Emitter<'_> {
     /// The page's text the standard fonts can't draw, drawn shaped as Type 3 glyphs beside the
     /// standard font that draws the rest, as PdfCraft's own text and form fields are: its Thai
     /// from the Thai face, and the Latin, Greek and Cyrillic letters WinAnsi lacks (`č`, `ř`)
-    /// from the bundled Inter face ([`shaped_pieces`]). Returns each such text step's pieces, the
+    /// from a face matching that font ([`shaped_pieces`]). Returns each such text step's pieces, the
     /// fonts that show them (one set for the page) and those fonts as page resources. A glyph
     /// that can't be read leaves the document as it was and the text to the standard font (`?`).
     fn shaped_text(&mut self, steps: &[Step]) -> (BTreeMap<usize, Vec<Piece>>, ShapedFonts, Dict) {
         let mut shaped: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
         for (i, step) in steps.iter().enumerate() {
             if let Some(Item::Text(s)) = step.item().map(bare)
-                && let Some(pieces) = shaped_pieces(&s.text)
+                && let Some(pieces) = shaped_pieces(&s.text, s.face.family.std14(s.face.bold, s.face.italic))
             {
                 shaped.insert(i, pieces);
             }
@@ -844,7 +844,7 @@ impl Emitter<'_> {
                 }
                 Item::Text(s) => {
                     // The form's own text, set in the standard fonts with what they lack shaped
-                    // from the Thai and Inter faces: what none draws is shown as `?` and reported
+                    // from the Thai and Latin faces: what none draws is shown as `?` and reported
                     // once (the layout goes on), never silently.
                     let pieces = pieces_of.get(&i);
                     if let Some(c) = undrawable(s, pieces) {

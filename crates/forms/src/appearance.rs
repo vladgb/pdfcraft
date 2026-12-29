@@ -24,7 +24,7 @@
 use pdfcraft_cos::{Dict, Document, Object, Stream};
 use pdfcraft_fonts::pdf::Metrics;
 use pdfcraft_fonts::shaped_text::{self, Piece, ShapedFonts};
-use pdfcraft_fonts::{UnicodeCMap, cjk_width, helvetica_width, literal, win_ansi, wrap_with};
+use pdfcraft_fonts::{Std14, UnicodeCMap, cjk_width, helvetica_width, literal, win_ansi, wrap_with};
 
 use crate::{Field, FieldKind, Widget, acroform, flags};
 
@@ -147,7 +147,7 @@ impl TextBox {
         };
         let latin = !self.font.as_ref().is_some_and(|enc| can_show(enc, false));
         let font = self.font.as_ref().filter(|enc| can_show(enc, latin)).unwrap_or(&FontText::WinAnsi);
-        let width_of = |t: &str, size: f64| shaped_text::fallback_width(t, size, false, latin, |s, size| font.width(s, size));
+        let width_of = |t: &str, size: f64| shaped_text::fallback_width(t, size, false, latin.then(|| font.beside()), |s, size| font.width(s, size));
         // The smallest an automatic size goes ([`auto_text_size_by`]).
         let size = self.size.unwrap_or(4.0);
         if self.multiline {
@@ -340,7 +340,9 @@ pub(crate) fn name_token(name: &[u8]) -> String {
 enum FontText {
     WinAnsi,
     /// A reused simple font's encoding, including indirect dictionaries and Differences.
-    Simple(Box<Metrics>),
+    /// With the standard font its `/BaseFont` names or resembles (else Helvetica), which the
+    /// letters it lacks are drawn to match.
+    Simple(Box<Metrics>, Std14),
     /// A composite font with a predefined Unicode CMap.
     Unicode(UnicodeCMap),
 }
@@ -350,14 +352,22 @@ impl FontText {
         match self {
             Self::WinAnsi => win_ansi(s),
             // Selection checks every displayed string first; wrapping only removes line breaks.
-            Self::Simple(metrics) => metrics.encode(&s.replace('\t', " ")).unwrap_or_default(),
+            Self::Simple(metrics, _) => metrics.encode(&s.replace('\t', " ")).unwrap_or_default(),
             Self::Unicode(cmap) => cmap.encode(s),
+        }
+    }
+
+    /// The standard font that letters this one lacks are drawn to match.
+    fn beside(&self) -> Std14 {
+        match self {
+            Self::Simple(_, font) => *font,
+            _ => Std14::Helvetica,
         }
     }
 
     fn can_encode(&self, s: &str) -> bool {
         match self {
-            Self::Simple(metrics) => metrics.encode(&s.replace('\t', " ")).is_some(),
+            Self::Simple(metrics, _) => metrics.encode(&s.replace('\t', " ")).is_some(),
             _ => true,
         }
     }
@@ -368,7 +378,7 @@ impl FontText {
     fn first_unencodable(&self, s: &str) -> Option<char> {
         match self {
             Self::WinAnsi => pdfcraft_fonts::first_undrawable(s),
-            Self::Simple(metrics) => {
+            Self::Simple(metrics, _) => {
                 // A whole string that encodes has no such character, in one pass over the font's
                 // ranges. Otherwise each distinct character is asked once (a call scans every range).
                 if metrics.encode(&s.replace('\t', " ")).is_some() {
@@ -387,7 +397,7 @@ impl FontText {
         match self {
             Self::WinAnsi => helvetica_width(s, size),
             // The font's `/Widths`, or its standard-14 metrics (Courier, Times) when it has none.
-            Self::Simple(metrics) => match metrics.encode(&s.replace(['\t', '\r', '\n'], " ")) {
+            Self::Simple(metrics, _) => match metrics.encode(&s.replace(['\t', '\r', '\n'], " ")) {
                 Some(bytes) => metrics.codes(&bytes).iter().map(|&(code, _)| metrics.width(code)).sum::<f64>() * size,
                 None => helvetica_width(s, size),
             },
@@ -416,7 +426,8 @@ fn dr_font(doc: &Document, name: &[u8]) -> Option<(Object, FontText)> {
     if matches!(fd.name(b"BaseFont"), Some(b"ZapfDingbats" | b"Symbol")) {
         return None;
     }
-    Some((entry, FontText::Simple(Box::new(Metrics::from_dict(doc, fd)))))
+    let base = pdfcraft_fonts::pdf::base_font_name(doc, fd);
+    Some((entry, FontText::Simple(Box::new(Metrics::from_dict(doc, fd)), Std14::from_base_font(&base).unwrap_or(Std14::Helvetica))))
 }
 
 /// A push button's caption, centered in a `width` × `height` box, in the font, size and color its
@@ -435,7 +446,7 @@ pub(crate) fn button_caption(doc: &Document, da: &str, caption: &str, width: f64
     let size = if da.size > 0.0 { da.size } else { auto };
     let fallback = enc.first_unencodable(caption).is_some();
     let thai = fallback && caption.chars().any(shaped_text::is_thai) && shaped_text::thai_refusal(caption).is_none();
-    let tw = if fallback { shaped_text::fallback_width(caption, size, thai, true, |s, size| enc.width(s, size)) } else { enc.width(caption, size) };
+    let tw = if fallback { shaped_text::fallback_width(caption, size, thai, Some(enc.beside()), |s, size| enc.width(s, size)) } else { enc.width(caption, size) };
     let at = ((width - tw) / 2.0, (height - size * 0.7) / 2.0);
     let (body, fonts, missing) = draw_lines(&[(at.0, at.1, caption.to_string())], size, &name, font, &enc, thai, fallback);
     let mut out = format!("BT /{} {size:.2} Tf {} ", name_token(&name), da.color).into_bytes();
@@ -846,7 +857,7 @@ pub(crate) fn thai_refusal(doc: &Document, f: &Field, text: &str) -> Option<Stri
     let held = |w: &Widget| {
         let wd = doc.get(w.obj).as_dict().cloned().unwrap_or_default();
         let da = parse_da_raw(wd.get(b"DA").and_then(|o| doc.resolve(o).as_string().map(|s| s.to_text())).as_deref().unwrap_or(&f.da));
-        dr_font(doc, &da.font).is_some_and(|(_, enc)| matches!(enc, FontText::Simple(_)) && text.split(['\n', '\r']).all(|l| enc.can_encode(l)))
+        dr_font(doc, &da.font).is_some_and(|(_, enc)| matches!(enc, FontText::Simple(..)) && text.split(['\n', '\r']).all(|l| enc.can_encode(l)))
     };
     if f.widgets.iter().all(held) { None } else { shaped_text::thai_refusal(text) }
 }
@@ -902,7 +913,7 @@ fn field_appearance_fit(doc: &Document, f: &Field, w: &Widget, values: &[String]
     let thai = matches!(f.kind, FieldKind::Text | FieldKind::Combo)
         && !f.is_comb()
         && text.chars().any(shaped_text::is_thai)
-        && !dr.as_ref().is_some_and(|(_, enc)| matches!(enc, FontText::Simple(_)) && can_show(enc, &text, false))
+        && !dr.as_ref().is_some_and(|(_, enc)| matches!(enc, FontText::Simple(..)) && can_show(enc, &text, false))
         && shaped_text::thai_refusal(&text).is_none();
     let latin_text: String = if thai { text.chars().filter(|c| !shaped_text::is_thai(*c)).collect() } else { text.clone() };
     // Latin, Greek and Cyrillic the form's font can't hold, nor Helvetica, are drawn from the
@@ -914,7 +925,7 @@ fn field_appearance_fit(doc: &Document, f: &Field, w: &Widget, values: &[String]
         None => (b"Helv".to_vec(), helvetica(), FontText::WinAnsi),
     };
     let width_of = |text: &str, size: f64| {
-        if thai || latin { shaped_text::fallback_width(text, size, thai, latin, |s, size| enc.width(s, size)) } else { enc.width(text, size) }
+        if thai || latin { shaped_text::fallback_width(text, size, thai, latin.then(|| enc.beside()), |s, size| enc.width(s, size)) } else { enc.width(text, size) }
     };
     // How far a line's ink reaches below and above its baseline (em), where Thai stacks or
     // descenders reach past the form font's (Helvetica's) -0.207 and 0.718; `None` otherwise.
@@ -1081,7 +1092,7 @@ fn draw_lines(
     fonts.set(font_name.to_vec(), font);
     let lines: Vec<String> = shown.iter().map(|(_, _, text)| text.clone()).collect();
     let (pieces, shaped) = if thai || latin {
-        shaped_text::fallback_appearance_lines(&lines, thai, latin, &mut fonts)
+        shaped_text::fallback_appearance_lines(&lines, thai, latin.then(|| enc.beside()), &mut fonts)
     } else {
         (lines.into_iter().map(|l| vec![Piece::Latin(l)]).collect(), ShapedFonts::default())
     };
@@ -1360,7 +1371,7 @@ mod tests {
         f.set(b"Subtype".to_vec(), Object::name("Type1"));
         f.set(b"BaseFont".to_vec(), Object::name("Helvetica"));
         f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
-        let font = FontText::Simple(Box::new(Metrics::from_dict(&doc, &f)));
+        let font = FontText::Simple(Box::new(Metrics::from_dict(&doc, &f)), Std14::Helvetica);
         assert_eq!(font.first_unencodable("h\u{e9}llo\tw\u{e9}rld"), None);
         assert_eq!(font.first_unencodable(&"a\u{e9}".repeat(1000)), None);
         assert_eq!(font.first_unencodable("ab\u{3a9}c\u{3a8}"), Some('\u{3a9}'));
