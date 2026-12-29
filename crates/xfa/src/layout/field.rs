@@ -202,7 +202,9 @@ impl Layouter<'_> {
         };
         let name = self.unique_name(f.common.name.as_deref().unwrap_or("field"), f.common.name.is_none());
         let som = som_path();
-        let read_only = matches!(f.access, Access::ReadOnly | Access::Protected);
+        // `readOnly` keeps the user from changing the content, and a button has none to change: it still
+        // clicks. `protected` also keeps events from it (XFA 3.3, the `access` property).
+        let read_only = f.access == Access::Protected || f.access == Access::ReadOnly && f.ui != Ui::Button;
         // The data's value wins over the template's default.
         let data_value: Option<String> =
             self.data.and_then(|d| d.value_at(&data_path(self.tpl, &som))).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());

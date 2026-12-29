@@ -1,10 +1,10 @@
 use super::host::{FieldNode, host};
-use super::instances::instance_manager;
+use super::instances::{instance_manager, list_object};
 use super::model::{MAX_DEPTH, MAX_NODES, XfaDoc, XfaEffect, XfaEvent, XfaKind, clip, payload, reset_names};
 use super::nodes::{node_index, node_object, noop, resolve_som, resolver, sink};
 use super::som_names::SomNames;
 use super::{
-    Attribute, Context, HashMap, HashSet, JsResult, JsString, JsValue, NativeFunction, ObjectInitializer, arg, data_object, error, function,
+    Attribute, Context, HashMap, HashSet, JsArray, JsResult, JsString, JsValue, NativeFunction, ObjectInitializer, arg, data_object, error, function,
     js_string, platform, printd, printf, printx, s, scand, text,
 };
 
@@ -160,6 +160,136 @@ fn reset_form(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         }
     }
     Ok(JsValue::undefined())
+}
+
+/// `event.target.dataObjects`: the files attached to the document, each with its `name`, or `null` without any.
+fn data_objects(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let names = host(ctx)?.borrow().doc.attachments.clone();
+    if names.is_empty() {
+        return Ok(JsValue::null());
+    }
+    let list = JsArray::new(ctx)?;
+    for name in names {
+        let file = ObjectInitializer::new(ctx).property(js_string!("name"), s(&name), Attribute::ENUMERABLE).build();
+        list.push(file, ctx)?;
+    }
+    Ok(list.into())
+}
+
+/// `event.target.removeDataObject(name)`: removes the attached file `name`. A name no file has does nothing.
+fn remove_data_object(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let name = text(&arg(args, 0), ctx)?;
+    let mut h = host(ctx)?.borrow_mut();
+    // Gone for the script only when the request is kept.
+    if h.doc.attachments.contains(&name) && h.admit(XfaEffect::RemoveAttachment(name.clone())) {
+        h.doc.attachments.retain(|a| *a != name);
+        h.attached.remove(&name);
+    }
+    Ok(JsValue::undefined())
+}
+
+/// Arguments of a document method, given in order or as one object with them by `names`.
+fn named_args<const N: usize>(args: &[JsValue], names: [&str; N], ctx: &mut Context) -> JsResult<[JsValue; N]> {
+    let mut out = std::array::from_fn(|i| arg(args, i));
+    if let Some(o) = arg(args, 0).as_object() {
+        for (v, name) in out.iter_mut().zip(names) {
+            *v = o.get(JsString::from(name), ctx)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Asks for the attached file `name` to hold `text`; an error when the request can't be kept, so that no script goes on as
+/// if the file were there.
+fn attach_text(ctx: &mut Context, name: String, text: String) -> JsResult<JsValue> {
+    let mut h = host(ctx)?.borrow_mut();
+    if !h.admit(XfaEffect::AttachText { name: name.clone(), text: text.clone() }) {
+        return Err(error("the file was not attached: the script asked for too much"));
+    }
+    if !h.doc.attachments.contains(&name) {
+        h.doc.attachments.push(name.clone());
+    }
+    h.attached.insert(name, text);
+    Ok(JsValue::undefined())
+}
+
+/// `event.target.createDataObject(cName, cValue)`: attaches a file holding the text `cValue`, in UTF-8.
+fn create_data_object(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let [name, value, _, crypt] = named_args(args, ["cName", "cValue", "cMIMEType", "cCryptFilter"], ctx)?;
+    if !crypt.is_null_or_undefined() {
+        return Err(error("createDataObject: a crypt filter is not supported"));
+    }
+    let (name, value) = (text(&name, ctx)?, text(&value, ctx)?);
+    if name.trim().is_empty() || name.contains(['/', '\\']) {
+        return Err(error("createDataObject: cName must be a file name"));
+    }
+    if host(ctx)?.borrow().doc.attachments.contains(&name) {
+        return Err(error("createDataObject: a file of that name is attached already"));
+    }
+    attach_text(ctx, name, value)
+}
+
+/// `event.target.getDataObjectContents(cName)`: a stream of what the attached file holds, for `util.stringFromStream`.
+/// Only a file this script attached can be read.
+fn data_object_contents(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let [name] = named_args(args, ["cName"], ctx)?;
+    let name = text(&name, ctx)?;
+    let (known, held) = {
+        let h = host(ctx)?.borrow();
+        (h.doc.attachments.contains(&name), h.attached.get(&name).cloned())
+    };
+    match held {
+        Some(held) => Ok(stream_object(ctx, &held)),
+        None if known => Err(error("getDataObjectContents: only a file the same script attached can be read")),
+        None => Err(error("getDataObjectContents: no file of that name is attached")),
+    }
+}
+
+/// `event.target.setDataObjectContents(cName, oStream)`: replaces what an attached file holds.
+fn set_data_object_contents(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let [name, stream] = named_args(args, ["cName", "oStream"], ctx)?;
+    let name = text(&name, ctx)?;
+    if !host(ctx)?.borrow().doc.attachments.contains(&name) {
+        return Err(error("setDataObjectContents: no file of that name is attached"));
+    }
+    let held = stream_text(&stream, ctx)?;
+    attach_text(ctx, name, held)
+}
+
+/// Where a stream object keeps its text (streams hold UTF-8 text only).
+const STREAM: &str = "__pdfcraftStreamText";
+
+fn stream_object(ctx: &mut Context, held: &str) -> JsValue {
+    ObjectInitializer::new(ctx).property(JsString::from(STREAM), s(held), Attribute::empty()).build().into()
+}
+
+fn stream_text(stream: &JsValue, ctx: &mut Context) -> JsResult<String> {
+    let held = match stream.as_object() {
+        Some(o) => o.get(JsString::from(STREAM), ctx)?,
+        None => JsValue::undefined(),
+    };
+    if held.is_undefined() { Err(error("not a stream object")) } else { text(&held, ctx) }
+}
+
+/// Refuses a character set other than UTF-8, the default.
+fn utf8_only(charset: &JsValue, ctx: &mut Context) -> JsResult<()> {
+    if charset.is_null_or_undefined() || matches!(text(charset, ctx)?.to_ascii_lowercase().as_str(), "utf-8" | "utf8") {
+        return Ok(());
+    }
+    Err(error("only the utf-8 character set is supported"))
+}
+
+/// `util.streamFromString(cString, cCharSet)`.
+fn stream_from_string(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    utf8_only(&arg(args, 1), ctx)?;
+    let held = text(&arg(args, 0), ctx)?;
+    Ok(stream_object(ctx, &held))
+}
+
+/// `util.stringFromStream(oStream, cCharSet)`.
+fn string_from_stream(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    utf8_only(&arg(args, 1), ctx)?;
+    Ok(s(&stream_text(&arg(args, 0), ctx)?))
 }
 
 /// `app.runtimeHighlight`: whether the viewer highlights form fields.
@@ -414,6 +544,16 @@ fn layout_span(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
     Ok(JsValue::from(host(ctx)?.borrow().layout_span(node)))
 }
 
+/// `xfa.layout.pageContent(page, type)`: the objects of the class `type` (`"field"`; every class when it is left out)
+/// laid out on `page`, counted from 0, in document order. Empty for a page the form doesn't have.
+fn page_content(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let page = arg(args, 0).to_integer_or_infinity(ctx)?.as_integer().and_then(|p| usize::try_from(p).ok());
+    let class = arg(args, 1);
+    let class = if class.is_undefined() { String::new() } else { text(&class, ctx)? };
+    let found = page.map(|p| host(ctx).map(|h| h.borrow().on_page(p, &class))).transpose()?.unwrap_or_default();
+    list_object(ctx, &found)
+}
+
 /// `xfa.layout.pageCount()` and `absPageCount()`: the document's page count.
 fn layout_page_count(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::from(host(ctx)?.borrow().doc.page_count as f64))
@@ -507,6 +647,7 @@ pub(super) fn install(ctx: &mut Context, event: &XfaEvent, doc: &XfaDoc, current
         .function(NativeFunction::from_fn_ptr(zero), js_string!("x"), 2)
         .function(NativeFunction::from_fn_ptr(zero), js_string!("y"), 2)
         .function(NativeFunction::from_fn_ptr(layout_span), js_string!("pageSpan"), 1)
+        .function(NativeFunction::from_fn_ptr(page_content), js_string!("pageContent"), 3)
         .property(js_string!("ready"), JsValue::from(true), Attribute::READONLY)
         .build();
     // Two event objects: `xfa.event`, named by the XFA event, whose target is the form node the
@@ -516,7 +657,13 @@ pub(super) fn install(ctx: &mut Context, event: &XfaEvent, doc: &XfaDoc, current
     // document's `numPages` reads the count `xfa.layout.pageCount()` gives, through the same
     // function.
     let page_count = function(ctx, NativeFunction::from_fn_ptr(layout_page_count));
+    let attached = function(ctx, NativeFunction::from_fn_ptr(data_objects));
     let acrobat_doc = ObjectInitializer::new(ctx)
+        .accessor(js_string!("dataObjects"), Some(attached), None, rw)
+        .function(NativeFunction::from_fn_ptr(remove_data_object), js_string!("removeDataObject"), 1)
+        .function(NativeFunction::from_fn_ptr(create_data_object), js_string!("createDataObject"), 4)
+        .function(NativeFunction::from_fn_ptr(data_object_contents), js_string!("getDataObjectContents"), 1)
+        .function(NativeFunction::from_fn_ptr(set_data_object_contents), js_string!("setDataObjectContents"), 2)
         .function(NativeFunction::from_fn_ptr(export_data_object), js_string!("exportDataObject"), 4)
         .accessor(js_string!("numPages"), Some(page_count), None, rw)
         .function(NativeFunction::from_fn_ptr(get_field), js_string!("getField"), 1)
@@ -605,6 +752,8 @@ pub(super) fn install(ctx: &mut Context, event: &XfaEvent, doc: &XfaDoc, current
         .function(NativeFunction::from_fn_ptr(printd), js_string!("printd"), 2)
         .function(NativeFunction::from_fn_ptr(printx), js_string!("printx"), 2)
         .function(NativeFunction::from_fn_ptr(scand), js_string!("scand"), 2)
+        .function(NativeFunction::from_fn_ptr(stream_from_string), js_string!("streamFromString"), 2)
+        .function(NativeFunction::from_fn_ptr(string_from_stream), js_string!("stringFromStream"), 2)
         .build();
     ctx.register_global_property(js_string!("util"), util, rw)?;
     // Unqualified names: the current node's children, its siblings, then each ancestor's

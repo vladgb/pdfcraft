@@ -96,6 +96,8 @@ pub struct XfaDoc {
     pub layout_known: bool,
     /// Whether the viewer highlights form fields (`app.runtimeHighlight`).
     pub highlight: bool,
+    /// The names of the files attached to the document (`event.target.dataObjects`).
+    pub attachments: Vec<String>,
 }
 
 /// Something a script changed or asked for.
@@ -133,6 +135,14 @@ pub enum XfaEffect {
     OpenAttachment {
         name: String,
         open: bool,
+    },
+    /// `event.target.removeDataObject(name)`: the attached file `name` is removed.
+    RemoveAttachment(String),
+    /// `event.target.createDataObject(name, text)`, `setDataObjectContents(name, stream)`: the attached file `name`
+    /// holds `text`, in UTF-8. It is added when there is none of that name.
+    AttachText {
+        name: String,
+        text: String,
     },
     /// `app.execMenuItem("ShowHide…")`: show or hide a side panel.
     ShowPanel(crate::Panel),
@@ -254,8 +264,9 @@ pub(super) fn payload(e: &XfaEffect) -> usize {
         }
         XfaEffect::AddInstance { som } | XfaEffect::RemoveInstance { som } => som.len(),
         XfaEffect::OpenAttachment { name, .. } => name.len(),
+        XfaEffect::AttachText { name, text } => name.len().saturating_add(text.len()),
         XfaEffect::MessageBox(m) => m.bytes(),
-        XfaEffect::LaunchUrl(s) | XfaEffect::SetFocus(s) => s.len(),
+        XfaEffect::LaunchUrl(s) | XfaEffect::SetFocus(s) | XfaEffect::RemoveAttachment(s) => s.len(),
         XfaEffect::ResetData(names) | XfaEffect::ResetFields(names) => {
             names.iter().fold(0usize, |n, s| n.saturating_add(s.len()).saturating_add(std::mem::size_of::<String>()))
         }

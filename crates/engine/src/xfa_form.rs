@@ -261,6 +261,7 @@ pub(crate) fn xfa_after_data_change(doc: &mut pdfcraft_cos::Document, cx: &mut E
             ran_away: false,
             highlight,
             time_scale: cx.xfa_time_scale,
+            date: cx.date.clone(),
             signatures: std::sync::Arc::clone(&cx.signatures),
             answers: Default::default(),
             relaid: false,

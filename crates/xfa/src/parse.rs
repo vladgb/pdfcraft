@@ -947,6 +947,15 @@ fn parse_script(s: XmlNode, activity: &str) -> Script {
 fn parse_script_objects(n: XmlNode, warnings: &mut Vec<String>) -> Vec<ScriptObject> {
     let mut out = Vec::new();
     for vars in children(n, "variables").take(8) {
+        for t in children(vars, "text").take(256) {
+            let Some(name) = t.attribute("name").map(str::trim).filter(|v| is_js_identifier(v)) else { continue };
+            let value = text_of(t);
+            if value.len() > MAX_SCRIPT_OBJECT_TEXT {
+                warnings.push(format!("the variable {name} is larger than {} MiB; it is left out", MAX_SCRIPT_OBJECT_TEXT >> 20));
+                continue;
+            }
+            out.push(ScriptObject { name: name.to_string(), text: text_variable(name, &value).into() });
+        }
         for s in children(vars, "script").take(64) {
             let Some(name) = s.attribute("name").map(str::trim).filter(|v| is_js_identifier(v)) else { continue };
             if !s.attribute("contentType").unwrap_or("").to_ascii_lowercase().contains("javascript") {
@@ -969,6 +978,21 @@ fn parse_script_objects(n: XmlNode, warnings: &mut Vec<String>) -> Vec<ScriptObj
         }
     }
     out
+}
+
+/// The code of a text variable, `<variables><text name="errMsg">…</text>`: an object scripts read and write as `errMsg.value`,
+/// which keeps what one script of an event wrote for the next, as a script object keeps its variables.
+fn text_variable(name: &str, value: &str) -> String {
+    let mut code = format!("var name = \"{name}\", className = \"text\", value = \"");
+    for c in value.chars() {
+        match c {
+            '"' | '\\' => code.extend(['\\', c]),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => code.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => code.push(c),
+        }
+    }
+    code.push_str("\";");
+    code
 }
 
 /// The longest script object read (a form's libraries reach a few hundred KiB).

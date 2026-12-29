@@ -1135,6 +1135,22 @@ fn prop_ref(o: &JsObject, ctx: &mut Context) -> JsResult<(usize, String)> {
     Ok((n as usize, path))
 }
 
+/// `node.nodes.remove(node.border)`: a property of the node goes back to what the template gives it, without what a script
+/// wrote there. Removing one of the form's objects this way is not supported (an instance goes with `removeInstance`).
+pub(crate) fn remove_property(_: &JsValue, args: &[JsValue], r: &JsObject, ctx: &mut Context) -> JsResult<JsValue> {
+    let (node, _) = prop_ref(r, ctx)?;
+    let property = match arg(args, 0).as_object() {
+        Some(o) => prop_ref(&o, ctx).ok().filter(|(n, path)| *n == node && steps(path).len() == 1),
+        None => None,
+    };
+    let Some((_, path)) = property else { return Err(error("nodes.remove: only a property of the same object can be removed")) };
+    let below = format!("{path}/");
+    if let Some(m) = host(ctx)?.borrow_mut().prop_writes.get_mut(&node) {
+        m.retain(|k, _| *k != path && !k.starts_with(&below));
+    }
+    Ok(JsValue::undefined())
+}
+
 /// A reference object for a node's own methods: the node and an empty path.
 pub(crate) fn node_ref(ctx: &mut Context, node: usize) -> JsObject {
     ObjectInitializer::new(ctx)

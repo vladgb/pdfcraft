@@ -37,7 +37,7 @@ const EVENT_BUDGET_MS: u64 = 5_000;
 /// user asking (on open, on every change), so they get fewer loop iterations than a click.
 fn limits_for(activity: &str) -> pdfcraft_js::Limits {
     match activity {
-        "click" | "change" | "exit" | "enter" => pdfcraft_js::Limits::default(),
+        "mouseDown" | "mouseUp" | "click" | "change" | "exit" | "enter" => pdfcraft_js::Limits::default(),
         _ => pdfcraft_js::Limits { loop_iterations: 100_000, recursion: 64 },
     }
 }
@@ -46,10 +46,13 @@ fn limits_for(activity: &str) -> pdfcraft_js::Limits {
 /// behind): scripts that run unasked are held tighter than a click's.
 fn timeout_for(activity: &str) -> std::time::Duration {
     std::time::Duration::from_millis(match activity {
-        "click" | "change" | "exit" | "enter" => 3_000,
+        "mouseDown" | "mouseUp" | "click" | "change" | "exit" | "enter" => 3_000,
         _ => 1_000,
     })
 }
+
+/// The scripts a click on a button runs, in order: the press, the release, then the click itself.
+const CLICK_ORDER: [&str; 3] = ["mouseDown", "mouseUp", "click"];
 
 /// Requests only a click may make (anything else asking is noted and ignored).
 fn click_only(e: &XfaEffect) -> Option<&'static str> {
@@ -58,6 +61,8 @@ fn click_only(e: &XfaEffect) -> Option<&'static str> {
         XfaEffect::SaveAs => Some("save"),
         XfaEffect::LaunchUrl(_) => Some("open a link"),
         XfaEffect::OpenAttachment { .. } => Some("open an attached file"),
+        XfaEffect::RemoveAttachment(_) => Some("remove an attached file"),
+        XfaEffect::AttachText { .. } => Some("attach a file"),
         XfaEffect::ShowPanel(_) => Some("show a side panel"),
         XfaEffect::SetFocus(_) => Some("move the focus"),
         _ => None,
@@ -147,6 +152,8 @@ pub(crate) struct XfaRun<'a> {
     /// start and each script's own): 1, unless the session was given another
     /// ([`crate::Session::with_xfa_time_scale`]).
     pub time_scale: u32,
+    /// The time of the edit, as a PDF date, for the files a script attaches.
+    pub date: Option<String>,
     /// How each signature field's signature checks, by field name
     /// ([`crate::js::signature_states`]), for
     /// `signatureInfo()` and `signatureValidate()` on the fields `event.target.getField(…)`
@@ -751,8 +758,13 @@ impl<'a, 'b> Runner<'a, 'b> {
 
     /// The script engine for this event.
     fn session(&mut self) -> &mut XfaSession {
-        let doc_info =
-            XfaDoc { file_name: String::new(), page: 0, page_count: self.run.page_count, layout_known: true, highlight: self.run.highlight, ..Default::default() };
+        let doc_info = XfaDoc {
+            page_count: self.run.page_count,
+            layout_known: true,
+            highlight: self.run.highlight,
+            attachments: if self.session.is_none() { pdfcraft_organize::attachment_keys(self.doc) } else { Vec::new() },
+            ..Default::default()
+        };
         let scale = self.run.time_scale;
         #[cfg(not(target_arch = "wasm32"))]
         let (prompts, asked) = (self.run.answers.prompts.clone(), Arc::clone(&self.run.answers.asked));
@@ -1149,6 +1161,14 @@ impl<'a, 'b> Runner<'a, 'b> {
         }
     }
 
+    /// The document's files changed: the event's next scripts are told.
+    fn attachments_changed(&mut self) {
+        let names = pdfcraft_organize::attachment_keys(self.doc);
+        if let Some(s) = &mut self.session {
+            s.set_attachments(names);
+        }
+    }
+
     /// Apply what a script of `ev` did. Returns whether the form has to be laid out again.
     fn apply_effects(&mut self, ev: &ScriptEvent, effects: &[XfaEffect]) -> Result<bool, String> {
         let mut relayout = false;
@@ -1173,7 +1193,7 @@ impl<'a, 'b> Runner<'a, 'b> {
             // Only a click script may print, save, open links or move the focus (not the
             // calculations a click sets off, nor anything run on open or on a change).
             if let Some(what) = click_only(e)
-                && ev.activity != "click"
+                && !CLICK_ORDER.contains(&ev.activity.as_str())
             {
                 let note = format!("{} ({}): a script may only {what} when a button is clicked; ignored", ev.som, ev.activity);
                 self.console([note]);
@@ -1262,6 +1282,22 @@ impl<'a, 'b> Runner<'a, 'b> {
                 XfaEffect::SaveAs => self.run.out.requests.push(Request::SaveAs),
                 XfaEffect::LaunchUrl(u) => self.run.out.requests.push(Request::LaunchUrl(u.clone())),
                 XfaEffect::OpenAttachment { name, open } => self.run.out.requests.push(Request::OpenAttachment { name: name.clone(), open: *open }),
+                XfaEffect::RemoveAttachment(name) => {
+                    // An earlier script of the event may have removed it already.
+                    if pdfcraft_organize::attachment_keys(self.doc).contains(name) {
+                        pdfcraft_organize::delete_attachment(self.doc, name).map_err(|e| e.to_string())?;
+                    }
+                    self.attachments_changed();
+                }
+                XfaEffect::AttachText { name, text } => {
+                    if pdfcraft_organize::attachment_keys(self.doc).contains(name) {
+                        pdfcraft_organize::delete_attachment(self.doc, name).map_err(|e| e.to_string())?;
+                    }
+                    let mime = pdfcraft_organize::mime_for_name(name);
+                    pdfcraft_organize::add_attachment(self.doc, name, text.as_bytes(), None, mime, self.run.date.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    self.attachments_changed();
+                }
                 XfaEffect::ShowPanel(p) => self.run.out.requests.push(Request::ShowPanel(*p)),
                 XfaEffect::SetFocus(som) => {
                     self.focus_requests.push((self.run.out.requests.len(), Some(som.clone())));
@@ -1842,9 +1878,12 @@ pub(crate) fn typed_date(
 /// A button's click script (or any event, by SOM path and activity), then calculations.
 pub(crate) fn on_event(doc: &mut pdfcraft_cos::Document, tpl: &Template, som: &str, activity: &str, run: &mut XfaRun) -> Result<(), String> {
     let mut r = Runner::new(doc, tpl, run, EVENT_BUDGET_MS);
-    let events = r.events_of(som, activity);
+    let mut events = r.events_of(som, activity);
     if events.is_empty() {
         return Err(format!("{som} has no {activity} script"));
+    }
+    if activity == "click" {
+        events = CLICK_ORDER.iter().flat_map(|a| r.events_of(som, a)).collect();
     }
     for ev in events {
         r.run(&ev, "")?;

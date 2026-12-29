@@ -9152,6 +9152,7 @@ fn on_changes_notes_only_the_exits_that_ran() {
         ran_away: true,
         highlight: false,
         time_scale: 1,
+        date: None,
         answers: Default::default(),
         relaid: false,
         signatures: Default::default(),
@@ -9167,6 +9168,7 @@ fn on_changes_notes_only_the_exits_that_ran() {
         ran_away: false,
         highlight: false,
         time_scale: 1,
+        date: None,
         answers: Default::default(),
         relaid: false,
         signatures: Default::default(),
@@ -14478,6 +14480,128 @@ fn run_javascript_runs_xfa_click_scripts_only_for_buttons() {
     assert_eq!(o.requests, [pdfcraft_js::Request::OpenAttachment { name: "Guide.pdf".into(), open: true }], "the button's click: {o:?}");
     let o = s.run_javascript(id, "", Some("note")).unwrap();
     assert!(o.requests.is_empty(), "a text field's click script doesn't run here: {o:?}");
+}
+
+/// A declaration's unlock button (a script object walks the fields of each page, reopens them and drops the attached
+/// files): the fields it opens can be filled, one the form protects stays locked, a read-only button still clicks, and a
+/// text field's exit script may not remove a file.
+#[test]
+fn an_unlock_button_reopens_the_fields_of_every_page_and_drops_the_attached_files() {
+    let xdp = r##"<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form" layout="tb">
+ <pageSet><pageArea name="front"><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/><medium short="8.5in" long="11in"/></pageArea></pageSet>
+ <variables><script contentType="application/x-javascript" name="lock">
+  function open() {
+   for (var p = 0; p &lt; xfa.host.numPages + 1; p++) {
+    var found = xfa.layout.pageContent(p, "field");
+    for (var i = 0; i &lt; found.length; i++)
+     found.item(i).access = found.item(i).assist.speak.value == "protected" ? "readOnly" : "open";
+   }
+   var files = event.target.dataObjects;
+   if (files != null) for (var f = 0; f &lt; files.length; f++) event.target.removeDataObject(files[f].name);
+  }</script></variables>
+ <field name="unlock" access="readOnly" w="2in" h="0.3in"><ui><button/></ui>
+  <event activity="click"><script contentType="application/x-javascript">lock.open(); note.rawValue = String(event.target.dataObjects);</script></event></field>
+ <field name="note" w="2in" h="0.3in"><ui><textEdit/></ui>
+  <event activity="exit"><script contentType="application/x-javascript">event.target.removeDataObject("a.xml");</script></event></field>
+ <field name="first" access="readOnly" w="2in" h="0.3in"><ui><textEdit/></ui></field>
+ <field name="sum" access="readOnly" w="2in" h="0.3in"><ui><textEdit/></ui><assist><speak>protected</speak></assist></field>
+ <subform name="two" layout="tb"><breakBefore targetType="pageArea" startNew="1"/>
+  <field name="second" access="readOnly" w="2in" h="0.3in"><ui><textEdit/></ui></field></subform>
+</subform>
+</template>
+</xdp:xdp>
+"##;
+    let mut doc = pdfcraft_cos::Document::open(Arc::new(pdfcraft_xfa::fixtures::shell(xdp))).unwrap();
+    for name in ["a.xml", "b.xml"] {
+        pdfcraft_organize::add_attachment(&mut doc, name, b"<a/>", None, None, None).unwrap();
+    }
+    let bytes = pdfcraft_cos::write_full(&doc, &pdfcraft_cos::SaveOptions::default()).unwrap();
+    let mut s = Session::new();
+    let id = s.open("unlock.pdf", None, Arc::new(bytes), None).expect("opens");
+    s.take_js_output(id);
+    let locked = |s: &Session, n: &str| s.get(id).unwrap().form.iter().find(|f| f.name == n).unwrap().read_only();
+    let files = |s: &Session| s.get(id).unwrap().info.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+    assert_eq!(s.get(id).unwrap().info.pages.len(), 2);
+    assert!(["first", "second", "sum"].iter().all(|n| locked(&s, n)) && !locked(&s, "unlock"));
+
+    s.apply(id, Edit::SetFieldValue { name: "note".into(), value: FieldValue::Text("x".into()) }).unwrap();
+    assert_eq!(files(&s), ["a.xml", "b.xml"], "only a click removes a file");
+    s.take_js_output(id);
+
+    let o = s.run_javascript(id, "", Some("unlock")).unwrap();
+    assert_eq!(o.error, None, "{o:?}");
+    assert!(!locked(&s, "first") && !locked(&s, "second"), "the fields of both pages open");
+    assert!(locked(&s, "sum"), "the form keeps this one locked");
+    assert!(files(&s).is_empty());
+    let note = s.get(id).unwrap().form.iter().find(|f| f.name == "note").unwrap().value.clone();
+    assert_eq!(note, ["null"], "the script sees the files gone");
+    s.undo(id).unwrap();
+    assert!(locked(&s, "first") && files(&s).len() == 2, "one undo step brings back the lock and the files");
+}
+
+/// A declaration's validate button: its mouseUp script puts what is missing in a text variable, and its click script, which
+/// runs after it, reads the variable and attaches the declaration's file, replacing it by way of a stream as UTF-8.
+#[test]
+fn a_validate_button_checks_the_fields_then_attaches_the_file_it_writes() {
+    let xdp = r##"<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form" layout="tb">
+ <pageSet><pageArea name="front"><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/><medium short="8.5in" long="11in"/></pageArea></pageSet>
+ <variables><text name="missing"/><text name="greeting">say "hi" \ now</text></variables>
+ <field name="town" w="2in" h="0.3in"><ui><textEdit/></ui><validate nullTest="error"/><assist><toolTip>Town</toolTip></assist></field>
+ <field name="note" w="2in" h="0.3in"><ui><textEdit/></ui>
+  <event activity="exit"><script contentType="application/x-javascript">event.target.createDataObject("sly.txt", "x");</script></event></field>
+ <field name="check" w="2in" h="0.3in"><ui><button/></ui>
+  <event activity="click"><script contentType="application/x-javascript">
+   if (missing.value !== "") xfa.host.messageBox(missing.value);
+   else {
+    var doc = event.target;
+    doc.removeDataObject("d.xml");
+    doc.createDataObject("d.xml", encodeURI("&lt;d town='" + town.rawValue + "'/&gt;"));
+    var text = decodeURI(util.stringFromStream(doc.getDataObjectContents("d.xml"), "utf-8"));
+    doc.setDataObjectContents("d.xml", util.streamFromString(text));
+    note.rawValue = doc.dataObjects.length + " " + greeting.value;
+   }</script></event>
+  <event activity="mouseUp"><script contentType="application/x-javascript">
+   missing.value = "";
+   if (town.validate.nullTest != "disabled" &amp;&amp; town.rawValue === null) missing.value += town.assist.toolTip.value;
+   else town.nodes.remove(town.border);</script></event></field>
+</subform>
+</template>
+</xdp:xdp>
+"##;
+    let mut s = Session::new();
+    let id = s.open("validate.pdf", None, Arc::new(pdfcraft_xfa::fixtures::shell(xdp)), None).expect("opens");
+    s.take_js_output(id);
+    let set =
+        |s: &mut Session, name: &str, v: &str| s.apply(id, Edit::SetFieldValue { name: name.into(), value: FieldValue::Text(v.into()) }).unwrap();
+    let files = |s: &Session| s.get(id).unwrap().info.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+
+    set(&mut s, "note", "x");
+    assert!(files(&s).is_empty(), "only a click attaches a file");
+    s.take_js_output(id);
+
+    let o = s.run_javascript(id, "", Some("check")).unwrap();
+    assert_eq!(o.error, None, "{o:?}");
+    assert_eq!(o.alerts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["Town"], "mouseUp ran first: {o:?}");
+    assert!(files(&s).is_empty());
+
+    // Twice: the second click replaces the file.
+    for town in ["Iași", "Târgu Mureș"] {
+        set(&mut s, "town", town);
+        let o = s.run_javascript(id, "", Some("check")).unwrap();
+        assert_eq!((o.error.clone(), o.alerts.len()), (None, 0), "{o:?}");
+        assert_eq!(files(&s), ["d.xml"]);
+        let saved = s.save_bytes(id).unwrap();
+        let att = s.get(id).unwrap().info.attachments[0].clone();
+        assert_eq!(String::from_utf8(pdfcraft_render::attachment_data(&saved, None, &att).unwrap()).unwrap(), format!("<d town='{town}'/>"));
+    }
+    let note = s.get(id).unwrap().form.iter().find(|f| f.name == "note").unwrap().value.clone();
+    assert_eq!(note, ["1 say \"hi\" \\ now"]);
 }
 
 /// In an XFA form a button's click script may open an attached file; the same request from a

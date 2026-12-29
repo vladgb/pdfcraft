@@ -985,6 +985,7 @@ pub(crate) fn run_edit(doc: &mut pdfcraft_cos::Document, edit: &Edit, cx: &mut E
                 ran_away: false,
                 highlight,
                 time_scale: cx.xfa_time_scale,
+                date: cx.date.clone(),
                 signatures: Arc::clone(&cx.signatures),
                 answers: std::mem::take(&mut cx.xfa_answers),
                 relaid: false,

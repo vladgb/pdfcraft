@@ -280,7 +280,12 @@ fn node_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
                 let h = host(ctx)?.borrow();
                 children.iter().copied().filter(|&c| h.nodes.get(c).is_some_and(|n| !n.gone)).collect()
             };
-            list_object(ctx, &live)?
+            let list = list_object(ctx, &live)?;
+            if let Some(o) = list.as_object() {
+                let remove = node_method(ctx, idx, props::remove_property);
+                o.set(js_string!("remove"), remove, false, ctx)?;
+            }
+            list
         }
         "all" => {
             let live = match parent {

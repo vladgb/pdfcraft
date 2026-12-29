@@ -543,7 +543,8 @@ pub struct ScriptObject {
 pub struct Subform {
     pub common: Common,
     pub layout: Layout,
-    /// `<variables><script name="…">`: JavaScript objects the subform's scripts call by name.
+    /// `<variables><script name="…">`: JavaScript objects the subform's scripts call by name, and its text variables
+    /// (`<text name="…">`) as objects with a `value`.
     pub script_objects: Vec<ScriptObject>,
     pub children: Vec<Node>,
     /// `<event activity="…"><script>` on the subform (initialize, calculate, …).

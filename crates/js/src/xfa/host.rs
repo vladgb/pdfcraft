@@ -125,6 +125,8 @@ pub(crate) struct XHost {
     /// Bytes of edges and corners copied when a script reached sides a border doesn't list,
     /// against [`super::props::MAX_COPIED`].
     pub(super) copied: usize,
+    /// The text of the files this script attached, by name: what `getDataObjectContents` can give.
+    pub(crate) attached: HashMap<String, String>,
     /// The answers to the script's message boxes ([`super::XfaEvent::answers`]).
     pub(crate) answers: Vec<Option<String>>,
     /// Message boxes shown so far ([`super::XfaOutcome::messages`]).
@@ -216,6 +218,7 @@ impl XHost {
             answers: Vec::new(),
             messages: 0,
             objects: Vec::new(),
+            attached: HashMap::new(),
             loaded_bytes: 0,
             failed_objects: std::collections::HashMap::new(),
             shape,
@@ -402,6 +405,13 @@ impl XHost {
             return self.doc.page as f64 + offset;
         }
         -1.0
+    }
+
+    /// The nodes of the class `class` (any when empty) laid out on page `page`, 0-based.
+    pub(crate) fn on_page(&self, page: usize, class: &str) -> Vec<usize> {
+        let on = |i: usize| self.layout_range(Some(i)).is_some_and(|(first, last)| (first..=last).contains(&page));
+        let of = |n: &HNode| class.is_empty() || n.kind.class_name() == class;
+        self.nodes.iter().enumerate().filter(|(i, n)| of(n) && on(*i)).map(|(i, _)| i).collect()
     }
 
     pub(crate) fn layout_span(&self, node: Option<usize>) -> f64 {

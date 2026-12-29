@@ -161,6 +161,11 @@ mod native {
             self
         }
 
+        /// The files attached to the document now, for the scripts still to run.
+        pub fn set_attachments(&mut self, names: Vec<String>) {
+            self.doc.attachments = names;
+        }
+
         /// Why nothing more runs, once a script was abandoned.
         pub fn dead(&self) -> Option<&str> {
             self.dead.as_deref()
@@ -324,6 +329,11 @@ mod native {
         /// No engine to start on wasm: nothing to scale.
         pub fn with_time_scale(self, _factor: u32) -> XfaSession {
             self
+        }
+
+        /// The files attached to the document now, for the scripts still to run.
+        pub fn set_attachments(&mut self, names: Vec<String>) {
+            self.doc.attachments = names;
         }
 
         pub fn dead(&self) -> Option<&str> {
