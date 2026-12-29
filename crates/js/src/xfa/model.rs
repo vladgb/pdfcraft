@@ -50,6 +50,8 @@ pub struct XfaNode {
     /// Fields: the value shown in the field's display picture, what `formattedValue` reads;
     /// `None` when the picture doesn't change it (the raw value is read then).
     pub formatted: Option<String>,
+    /// Inclusive first and last pages (zero-based) of the field in the last layout.
+    pub layout_pages: Option<(usize, usize)>,
     /// The template's attributes and property elements of the object (border, ui, validate, …),
     /// shared: snapshots taken for each script point at the same tree.
     pub props: std::sync::Arc<super::XfaProps>,
@@ -90,6 +92,8 @@ pub struct XfaDoc {
     /// The document's form fields, each named by the SOM expression of the XFA field it shows
     /// (`form1[0].page1[0].total[0]`), as `event.target.getField(…)` finds them.
     pub fields: std::sync::Arc<Vec<crate::FieldState>>,
+    /// The caller supplies real node placement, including the absence of a layout for some nodes.
+    pub layout_known: bool,
     /// Whether the viewer highlights form fields (`app.runtimeHighlight`).
     pub highlight: bool,
 }
