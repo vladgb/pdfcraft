@@ -1106,3 +1106,33 @@ fn a_required_check_sees_the_selection_the_script_just_wrote_to_a_group_or_its_b
     ];
     assert_eq!(o.result.as_deref(), Some(expected.join(";").as_str()));
 }
+
+/// `editValue` is what the field shows: a choice list's entry for the value it saves, whichever list is marked as the saved
+/// one, and any other field's value. A member the host only stands in for reads as empty text.
+#[test]
+fn edit_value_is_the_text_the_field_shows() {
+    let items = |attrs: &[(&str, &str)], entries: &[&str]| p("items", attrs, entries.iter().map(|e| t("text", &[], e)).collect());
+    let list = |name: &str, value: &str, lists: Vec<_>| {
+        let mut n = node(name, XfaKind::Field, &[], lists);
+        n.value = value.into();
+        n
+    };
+    let root = XfaNode {
+        name: "form1".into(),
+        som: "form1[0]".into(),
+        kind: Some(XfaKind::Subform),
+        children: vec![
+            list("country", "FR", vec![items(&[], &["Canada", "France"]), items(&[("save", "1")], &["CA", "FR"])]),
+            list("first", "1", vec![items(&[("save", "1")], &["1", "2"]), items(&[], &["One", "Two"])]),
+            list("other", "Mars", vec![items(&[], &["Canada"]), items(&[("save", "1")], &["CA"])]),
+            list("size", "M", vec![items(&[], &["S", "M"])]),
+            list("empty", "", vec![]),
+        ],
+        ..Default::default()
+    };
+    for (field, want) in [("country", "France"), ("first", "One"), ("other", "Mars"), ("size", "M"), ("empty", "")] {
+        assert_eq!(eval_on(&root, "this.editValue", field), want, "{field}");
+    }
+    assert_eq!(eval_on(&root, "'Chosen: ' + this.editValue", "country"), "Chosen: France");
+    assert_eq!(eval_on(&root, "'[' + this.locale + ']'", "country"), "[]");
+}
